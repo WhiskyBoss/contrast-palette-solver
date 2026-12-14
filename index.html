@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>對比色票求解 Contrast Palette Solver</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#141318;color:#f2f0ea;line-height:1.55}
+header,main,footer{max-width:1080px;margin:auto;padding:16px}h1{margin:6px 0;font-size:clamp(24px,5vw,38px)}h1 span{display:block;color:#ffc857;font-size:.55em;letter-spacing:.08em}
+.sub{color:#c9c4b8}.badge{display:inline-block;background:#33290f;border:1px solid #8a6d1f;color:#ffe3a3;border-radius:999px;padding:2px 10px;font-size:13px;margin:2px}
+.card{background:#201e26;border:1px solid #38344a;border-radius:16px;padding:16px;margin:14px 0}h2{margin:0 0 10px;font-size:19px}h3{color:#ffc857;margin:14px 0 6px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}label{font-size:13px;color:#c9c4b8;display:grid;gap:4px}
+input,select{background:#121118;color:#fff;border:1px solid #45405e;border-radius:9px;padding:9px;width:100%;font:inherit}input[type=color]{height:44px;padding:3px}
+button{background:#e8a812;color:#1a1405;border:0;border-radius:10px;padding:10px 14px;font:inherit;font-weight:700;cursor:pointer}button.alt{background:#2c2938;color:#eee;border:1px solid #45405e;font-weight:400}button:active{transform:scale(.98)}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.swatches{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.swatch{border-radius:14px;overflow:hidden;border:1px solid #45405e;background:#121118}.swatch .chip{height:74px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:20px}
+.swatch .meta{padding:10px;font-size:13px}.pass{color:#5ee08a}.fail{color:#ff7aa2}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{padding:7px 6px;border-bottom:1px solid #38344a;text-align:left}th{color:#c9c4b8}
+.dot{display:inline-block;width:20px;height:20px;border-radius:6px;vertical-align:middle;border:1px solid #666}
+pre{background:#121118;border-radius:12px;padding:12px;overflow:auto;font-size:13px}
+footer{color:#a49e90;font-size:13px;border-top:1px solid #38344a}
+</style></head><body>
+<header><h1>🎨 對比色票求解 <span>CONTRAST PALETTE SOLVER</span></h1>
+<p class="sub">給我你想要的品牌色與背景，我在 Lab 色彩空間搜尋「離原色最近、又同時滿足 WCAG 對比與色盲安全距離」的色票——多重限制一起最佳化，而不是一色一色硬調。</p>
+<span class="badge">WCAG AA / AAA</span><span class="badge">Lab + ΔE00</span><span class="badge">色盲模擬（示意矩陣）</span><span class="badge">本機運算</span></header>
+<main>
+<section class="card"><h2>1️⃣ 原色與限制</h2>
+<div class="grid" id="colorInputs"></div>
+<div class="grid" style="margin-top:12px">
+<label>背景色<input type="color" id="bg" value="#ffffff"></label>
+<label>對比目標<select id="target"><option value="3">AA 大字 3.0</option><option value="4.5" selected>AA 一般字 4.5</option><option value="7">AAA 一般字 7.0</option></select></label>
+<label>色盲類型<select id="cbType"><option value="deutan" selected>綠色盲 deutan</option><option value="protan">紅色盲 protan</option><option value="tritan">藍色盲 tritan</option><option value="all">三種都要安全</option></select></label>
+<label>色盲下最小距離 ΔE<input id="minDist" type="range" min="0" max="40" value="14"></label>
+<label>隨機種子<input id="seed" type="number" value="7"></label>
+</div>
+<p id="minDistVal" style="color:#c9c4b8"></p>
+<div class="row"><button id="solve">🔎 求解色票</button><button class="alt" id="addColor">＋ 加一色</button><button class="alt" id="removeColor">－ 減一色</button><button class="alt" id="randomize">🎲 隨機原色</button></div>
+</section>
+
+<section class="card"><h2>2️⃣ 求解結果</h2><div id="result"><p style="color:#a49e90">按「求解色票」開始。</p></div></section>
+
+<section class="card"><h2>📖 方法（教學模型）</h2>
+<ul>
+<li><b>對比：</b>WCAG 相對亮度公式（sRGB 線性化後 0.2126R+0.7152G+0.0722B），對比 = (L<sub>亮</sub>+0.05)/(L<sub>暗</sub>+0.05)，黑白 = 21。</li>
+<li><b>搜尋：</b>每色在 Lab 空間產生候選（L 全掃描 × 彩度縮放 × 色相微旋），超出 sRGB 色域者剔除；先過對比門檻，再以 CIEDE2000 距原色排序。</li>
+<li><b>多重限制：</b>以 beam search 組合各色候選，目標 = 最小化總 ΔE00，同時讓任兩色在色盲模擬下的距離 ≥ 你設的門檻。</li>
+<li><b>色盲模擬：</b>使用簡化線性矩陣（示意，近似 Machado 模型），僅供設計參考，非醫療判斷。</li>
+</ul>
+<p style="color:#ffc857">⚠️ 若限制互相衝突（例如 AAA + 淺色背景 + 要求原色幾乎不變），求解器會回報不可行並給出最接近的方案，請放寬門檻再試。</p>
+</section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途，色盲模擬為示意矩陣、求解結果為教學模型，正式上線前請以真實 WCAG 檢測工具與使用者測試驗證。所有運算僅在本機處理、不上傳。Contrast Palette Solver — educational, local-only.</footer>
+
+<script>
+"use strict";
+function mulberry32(a){a=a>>>0;return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+/* ---------- color conversions ---------- */
+function hexToRgb(hex){
+ var h=String(hex).trim().replace(/^#/,"");
+ if(h.length===3)h=h.split("").map(function(c){return c+c}).join("");
+ var n=parseInt(h,16);
+ if(h.length!==6||isNaN(n))return null;
+ return{r:(n>>16)&255,g:(n>>8)&255,b:n&255};
+}
+function rgbToHex(c){function p(v){return("0"+clamp(Math.round(v),0,255).toString(16)).slice(-2)}return "#"+p(c.r)+p(c.g)+p(c.b)}
+function srgbToLinear(v){v/=255;return v<=0.04045?v/12.92:Math.pow((v+0.055)/1.055,2.4)}
+function linearToSrgb(v){var s=v<=0.0031308?12.92*v:1.055*Math.pow(Math.max(v,0),1/2.4)-0.055;return s*255}
+function relativeLuminance(c){return 0.2126*srgbToLinear(c.r)+0.7152*srgbToLinear(c.g)+0.0722*srgbToLinear(c.b)}
+function contrastRatio(a,b){
+ var ca=typeof a==="string"?hexToRgb(a):a,cb=typeof b==="string"?hexToRgb(b):b;
+ var la=relativeLuminance(ca),lb=relativeLuminance(cb);
+ var hi=Math.max(la,lb),lo=Math.min(la,lb);return (hi+0.05)/(lo+0.05);
+}
+function wcagLevel(ratio,large){return ratio>=(large?4.5:7)?"AAA":ratio>=(large?3:4.5)?"AA":"不及格"}
+/* RGB <-> XYZ (D65) <-> Lab */
+function rgbToXyz(c){
+ var r=srgbToLinear(c.r),g=srgbToLinear(c.g),b=srgbToLinear(c.b);
+ return{x:(r*0.4124+g*0.3576+b*0.1805)*100,y:(r*0.2126+g*0.7152+b*0.0722)*100,z:(r*0.0193+g*0.1192+b*0.9505)*100};
+}
+function xyzToRgb(xyz){
+ var x=xyz.x/100,y=xyz.y/100,z=xyz.z/100;
+ var r=x*3.2406+y*-1.5372+z*-0.4986,g=x*-0.9689+y*1.8758+z*0.0415,b=x*0.0557+y*-0.2040+z*1.0570;
+ var raw={r:linearToSrgb(r),g:linearToSrgb(g),b:linearToSrgb(b)};
+ var inGamut=raw.r>=-0.5&&raw.r<=255.5&&raw.g>=-0.5&&raw.g<=255.5&&raw.b>=-0.5&&raw.b<=255.5;
+ return{r:clamp(Math.round(raw.r),0,255),g:clamp(Math.round(raw.g),0,255),b:clamp(Math.round(raw.b),0,255),inGamut:inGamut};
+}
+var XN=95.047,YN=100,ZN=108.883;
+function labF(t){return t>0.008856?Math.cbrt(t):7.787*t+16/116}
+function xyzToLab(xyz){var fx=labF(xyz.x/XN),fy=labF(xyz.y/YN),fz=labF(xyz.z/ZN);return{L:116*fy-16,a:500*(fx-fy),b:200*(fy-fz)}}
+function labToXyz(lab){
+ var fy=(lab.L+16)/116,fx=fy+lab.a/500,fz=fy-lab.b/200;
+ function inv(f){return f*f*f>0.008856?f*f*f:(f-16/116)/7.787}
+ return{x:XN*inv(fx),y:lab.L>903.3*0.008856?YN*Math.pow(fy,3):YN*lab.L/903.3,z:ZN*inv(fz)};
+}
+function rgbToLab(c){return xyzToLab(rgbToXyz(c))}
+function labToRgb(lab){return xyzToRgb(labToXyz(lab))}
+function deltaE76(l1,l2){return Math.sqrt(Math.pow(l1.L-l2.L,2)+Math.pow(l1.a-l2.a,2)+Math.pow(l1.b-l2.b,2))}
+/* CIEDE2000 */
+function deltaE00(l1,l2){
+ var rad=Math.PI/180;
+ var C1=Math.hypot(l1.a,l1.b),C2=Math.hypot(l2.a,l2.b),Cb=(C1+C2)/2;
+ var G=0.5*(1-Math.sqrt(Math.pow(Cb,7)/(Math.pow(Cb,7)+Math.pow(25,7))));
+ var a1p=(1+G)*l1.a,a2p=(1+G)*l2.a;
+ var C1p=Math.hypot(a1p,l1.b),C2p=Math.hypot(a2p,l2.b);
+ function hp(ap,b){if(ap===0&&b===0)return 0;var h=Math.atan2(b,ap)/rad;return h<0?h+360:h}
+ var h1p=hp(a1p,l1.b),h2p=hp(a2p,l2.b);
+ var dLp=l2.L-l1.L,dCp=C2p-C1p,dhp;
+ if(C1p*C2p===0)dhp=0;else{dhp=h2p-h1p;if(dhp>180)dhp-=360;else if(dhp<-180)dhp+=360}
+ var dHp=2*Math.sqrt(C1p*C2p)*Math.sin(dhp*rad/2);
+ var Lbp=(l1.L+l2.L)/2,Cbp=(C1p+C2p)/2,hbp;
+ if(C1p*C2p===0)hbp=h1p+h2p;else if(Math.abs(h1p-h2p)<=180)hbp=(h1p+h2p)/2;else hbp=(h1p+h2p+(h1p+h2p<360?360:-360))/2;
+ var T=1-0.17*Math.cos((hbp-30)*rad)+0.24*Math.cos(2*hbp*rad)+0.32*Math.cos((3*hbp+6)*rad)-0.20*Math.cos((4*hbp-63)*rad);
+ var dTheta=30*Math.exp(-Math.pow((hbp-275)/25,2));
+ var Rc=2*Math.sqrt(Math.pow(Cbp,7)/(Math.pow(Cbp,7)+Math.pow(25,7)));
+ var Sl=1+(0.015*Math.pow(Lbp-50,2))/Math.sqrt(20+Math.pow(Lbp-50,2));
+ var Sc=1+0.045*Cbp,Sh=1+0.015*Cbp*T;
+ var Rt=-Math.sin(2*dTheta*rad)*Rc;
+ return Math.sqrt(Math.pow(dLp/Sl,2)+Math.pow(dCp/Sc,2)+Math.pow(dHp/Sh,2)+Rt*(dCp/Sc)*(dHp/Sh));
+}
+/* ---------- colorblind simulation (示意矩陣) ---------- */
+var CB_MATRICES={
+ protan:[0.567,0.433,0, 0.558,0.442,0, 0,0.242,0.758],
+ deutan:[0.625,0.375,0, 0.7,0.3,0, 0,0.3,0.7],
+ tritan:[0.95,0.05,0, 0,0.433,0.567, 0,0.475,0.525]
+};
+function simulateColorblind(c,type){
+ var m=CB_MATRICES[type];if(!m)return{r:c.r,g:c.g,b:c.b};
+ return{r:clamp(Math.round(m[0]*c.r+m[1]*c.g+m[2]*c.b),0,255),
+        g:clamp(Math.round(m[3]*c.r+m[4]*c.g+m[5]*c.b),0,255),
+        b:clamp(Math.round(m[6]*c.r+m[7]*c.g+m[8]*c.b),0,255)};
+}
+function cbDistance(rgbA,rgbB,type){
+ var types=type==="all"?["protan","deutan","tritan"]:[type];
+ var min=Infinity;
+ types.forEach(function(t){
+   var d=deltaE00(rgbToLab(simulateColorblind(rgbA,t)),rgbToLab(simulateColorblind(rgbB,t)));
+   if(d<min)min=d;
+ });
+ return min;
+}
+/* ---------- solver ---------- */
+function candidatesFor(origRgb,bgRgb,target){
+ var origLab=rgbToLab(origRgb),cands=[],seen={};
+ var chromaScales=[1,0.85,0.7,0.55,1.15],hueShifts=[0,-12,12,-24,24];
+ for(var L=2;L<=98;L+=2){
+  for(var ci=0;ci<chromaScales.length;ci++){
+   for(var hi=0;hi<hueShifts.length;hi++){
+     var cs=chromaScales[ci],ang=hueShifts[hi]*Math.PI/180;
+     var a=(origLab.a*Math.cos(ang)-origLab.b*Math.sin(ang))*cs;
+     var b=(origLab.a*Math.sin(ang)+origLab.b*Math.cos(ang))*cs;
+     var rgb=labToRgb({L:L,a:a,b:b});
+     if(!rgb.inGamut)continue;
+     var hex=rgbToHex(rgb);if(seen[hex])continue;seen[hex]=1;
+     var ratio=contrastRatio(rgb,bgRgb);
+     if(ratio<target)continue;
+     var lab=rgbToLab(rgb);cands.push({rgb:rgb,hex:hex,lab:lab,ratio:ratio,deltaE:deltaE00(origLab,lab)});
+   }
+  }
+ }
+ // also keep original itself if it already passes
+ if(contrastRatio(origRgb,bgRgb)>=target&&!seen[rgbToHex(origRgb)])
+   cands.push({rgb:origRgb,hex:rgbToHex(origRgb),lab:origLab,ratio:contrastRatio(origRgb,bgRgb),deltaE:0});
+ cands.sort(function(x,y){return x.deltaE-y.deltaE});
+ return cands;
+}
+function solvePalette(colors,bg,opts){
+ opts=opts||{};var target=opts.target||4.5,minDist=opts.minCbDist==null?14:opts.minCbDist;
+ var cbType=opts.cbType||"deutan",beamWidth=opts.beamWidth||60;
+ var bgRgb=typeof bg==="string"?hexToRgb(bg):bg;
+ var origRgbs=colors.map(function(c){return typeof c==="string"?hexToRgb(c):c});
+ var candLists=origRgbs.map(function(c){
+   var all=candidatesFor(c,bgRgb,target);
+   // shortlist: nearest 36 by ΔE plus a stride sample of the rest for hue/lightness diversity
+   var short=all.slice(0,36);
+   for(var i=36;i<all.length&&short.length<72;i+=Math.max(1,Math.floor(all.length/36)))short.push(all[i]);
+   short.forEach(function(cand){
+     cand._cbLab={};
+     ["protan","deutan","tritan"].forEach(function(t){cand._cbLab[t]=rgbToLab(simulateColorblind(cand.rgb,t))});
+   });
+   return short;
+ });
+ var feasibleContrast=candLists.every(function(l){return l.length>0});
+ if(!feasibleContrast){
+   // report closest attempt: per-color best-ratio candidate ignoring target (darkest/lightest extreme)
+   return{feasible:false,reason:"contrast",palette:origRgbs.map(function(c,i){
+     return{original:rgbToHex(c),solved:rgbToHex(c),contrast:contrastRatio(c,bgRgb),deltaE:0,ok:false};
+   }),totalDeltaE:Infinity,minCbDistance:0,target:target};
+ }
+ // beam search over combinations: minimise total ΔE + heavy penalty for cb-distance shortfall
+ var beam=[{picks:[],cost:0,totalDeltaE:0,minCb:Infinity}];
+ for(var idx=0;idx<candLists.length;idx++){
+   var next=[];
+   for(var bi=0;bi<beam.length;bi++){
+     var state=beam[bi];
+     for(var ci=0;ci<candLists[idx].length;ci++){
+       var cand=candLists[idx][ci],penalty=0,minCb=state.minCb;
+       for(var pi=0;pi<state.picks.length;pi++){
+         var types=cbType==="all"?["protan","deutan","tritan"]:[cbType],d=Infinity;
+         for(var ti=0;ti<types.length;ti++){var dd=deltaE00(state.picks[pi]._cbLab[types[ti]],cand._cbLab[types[ti]]);if(dd<d)d=dd}
+         if(d<minCb)minCb=d;
+         if(d<minDist)penalty+=(minDist-d)*(minDist-d)*12;
+       }
+       next.push({picks:state.picks.concat([cand]),cost:state.cost+cand.deltaE+penalty,
+                  totalDeltaE:state.totalDeltaE+cand.deltaE,minCb:minCb});
+     }
+   }
+   next.sort(function(x,y){return x.cost-y.cost});
+   beam=next.slice(0,beamWidth);
+ }
+ var best=beam[0];
+ var palette=best.picks.map(function(cand,i){
+   return{original:rgbToHex(origRgbs[i]),solved:cand.hex,contrast:cand.ratio,deltaE:cand.deltaE,
+          ok:cand.ratio>=target,level:wcagLevel(cand.ratio,false)};
+ });
+ var cbOk=origRgbs.length<2||best.minCb>=minDist;
+ return{feasible:cbOk,reason:cbOk?"ok":"colorblind-distance",palette:palette,
+        totalDeltaE:best.totalDeltaE,minCbDistance:origRgbs.length<2?Infinity:best.minCb,
+        target:target,cbType:cbType,candidateCounts:candLists.map(function(l){return l.length})};
+}
+function checkPalette(colors,bg,opts){
+ opts=opts||{};var target=opts.target||4.5,bgRgb=typeof bg==="string"?hexToRgb(bg):bg;
+ return colors.map(function(c){
+   var rgb=typeof c==="string"?hexToRgb(c):c,ratio=contrastRatio(rgb,bgRgb);
+   return{hex:rgbToHex(rgb),contrast:ratio,aa:ratio>=4.5,aaa:ratio>=7,aaLarge:ratio>=3,ok:ratio>=target};
+ });
+}
+/* ---------- UI ---------- */
+var state={colors:["#e8a812","#3a86ff","#ff5d8f","#2ec4b6"],last:null};
+function $(id){return document.getElementById(id)}
+function renderInputs(){
+ $("colorInputs").innerHTML=state.colors.map(function(c,i){
+   return "<label>原色 "+(i+1)+"<input type='color' data-i='"+i+"' value='"+c+"'><input type='text' data-hex='"+i+"' value='"+c+"'></label>"}).join("");
+ document.querySelectorAll("[data-i]").forEach(function(el){el.addEventListener("input",function(){state.colors[+el.getAttribute("data-i")]=el.value;renderInputs()})});
+ document.querySelectorAll("[data-hex]").forEach(function(el){el.addEventListener("change",function(){var rgb=hexToRgb(el.value);if(rgb)state.colors[+el.getAttribute("data-hex")]=rgbToHex(rgb);renderInputs()})});
+}
+function syncLabel(){$("minDistVal").textContent="色盲模擬下任兩色距離至少 ΔE00 ≥ "+$("minDist").value}
+function doSolve(){
+ var bg=$("bg").value,target=+$("target").value,cbType=$("cbType").value,minDist=+$("minDist").value;
+ var res=solvePalette(state.colors,bg,{target:target,cbType:cbType,minCbDist:minDist});
+ state.last=res;
+ var bgRgb=hexToRgb(bg);
+ var cards=res.palette.map(function(p,i){
+   var sim=simulateColorblind(hexToRgb(p.solved),cbType==="all"?"deutan":cbType);
+   return "<div class='swatch'><div class='chip' style='background:"+p.solved+";color:"+bg+"'>Aa</div>"+
+   "<div class='meta'><b>"+p.solved+"</b>（原 "+p.original+"）<br>對比 "+p.contrast.toFixed(2)+" : 1 "+
+   "<span class='"+(p.ok?"pass":"fail")+"'>"+(p.ok?"✓ 達標":"✗ 未達標")+"</span>・"+p.level+"<br>ΔE00 距原色 "+p.deltaE.toFixed(1)+
+   "<br>色盲模擬 <span class='dot' style='background:"+rgbToHex(sim)+"'></span> "+rgbToHex(sim)+"</div></div>"}).join("");
+ var css=":root{\n  --bg: "+bg+";\n"+res.palette.map(function(p,i){return "  --color-"+(i+1)+": "+p.solved+";"}).join("\n")+"\n}";
+ $("result").innerHTML=
+  "<p>"+(res.feasible?"✅ 找到同時滿足對比 ≥ "+target+" 與色盲距離的色票。":"⚠️ 限制衝突（"+(res.reason==="contrast"?"有顏色在任何明度下都達不到對比目標":"色盲距離門檻無法完全滿足")+"），以下為最接近方案，請放寬門檻。")+
+  " 總 ΔE00 = "+(isFinite(res.totalDeltaE)?res.totalDeltaE.toFixed(1):"—")+"，色盲下最小兩兩距離 = "+(isFinite(res.minCbDistance)?res.minCbDistance.toFixed(1):"∞（單色）")+"</p>"+
+  "<div class='swatches'>"+cards+"</div>"+
+  "<h3>預覽（解出色票當文字、背景 "+bg+"）</h3><div style='background:"+bg+";border-radius:12px;padding:16px'>"+
+  res.palette.map(function(p){return "<p style='color:"+p.solved+";margin:6px 0;font-weight:700'>範例文字 Sample — "+p.solved+"（對比 "+p.contrast.toFixed(2)+"）</p>"}).join("")+"</div>"+
+  "<h3>CSS 變數</h3><pre>"+css+"</pre><div class='row'><button class='alt' id='copyCss'>複製 CSS</button></div>";
+ var btn=$("copyCss");
+ if(btn)btn.addEventListener("click",function(){
+   try{if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(css)}catch(e){}
+   btn.textContent="已複製（若瀏覽器允許）";
+ });
+}
+if(typeof document!=="undefined"&&document.getElementById("solve")){
+ renderInputs();syncLabel();
+ $("minDist").addEventListener("input",syncLabel);
+ $("solve").addEventListener("click",doSolve);
+ $("addColor").addEventListener("click",function(){if(state.colors.length<6){state.colors.push("#8338ec");renderInputs()}});
+ $("removeColor").addEventListener("click",function(){if(state.colors.length>1){state.colors.pop();renderInputs()}});
+ $("randomize").addEventListener("click",function(){
+   var rng=mulberry32(+$("seed").value+Date.now()%100000);
+   state.colors=state.colors.map(function(){return rgbToHex({r:Math.floor(rng()*256),g:Math.floor(rng()*256),b:Math.floor(rng()*256)})});
+   renderInputs();
+ });
+ doSolve();
+}
+window.__app={mulberry32:mulberry32,hexToRgb:hexToRgb,rgbToHex:rgbToHex,relativeLuminance:relativeLuminance,contrastRatio:contrastRatio,wcagLevel:wcagLevel,rgbToLab:rgbToLab,labToRgb:labToRgb,deltaE76:deltaE76,deltaE00:deltaE00,simulateColorblind:simulateColorblind,cbDistance:cbDistance,candidatesFor:candidatesFor,solvePalette:solvePalette,checkPalette:checkPalette,state:state};
+</script></body></html>
